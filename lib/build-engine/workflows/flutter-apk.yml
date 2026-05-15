@@ -1,0 +1,40 @@
+name: Flutter APK Build
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: ForgeX Build ID
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.19.0
+          channel: stable
+      - name: Get dependencies
+        run: flutter pub get
+      - name: Build APK
+        run: flutter build apk --release
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-apk-${{ github.event.inputs.build_id }}
+          path: build/app/outputs/flutter-apk/app-release.apk
+          retention-days: 7
+      - name: Notify ForgeX
+        if: always()
+        run: |
+          STATUS="${{ job.status }}"
+          curl -X POST "${{ secrets.FORGEX_API_URL }}/api/builds/${{ github.event.inputs.build_id }}/logs" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\": \"$([ \"$STATUS\" = 'success' ] && echo 'success' || echo 'failed')\"}"

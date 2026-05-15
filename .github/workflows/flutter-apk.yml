@@ -1,0 +1,60 @@
+name: Build Flutter APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Supabase Build ID"
+        required: true
+      source:
+        description: "Source type (github or zip)"
+        required: true
+      repo_url:
+        description: "GitHub repository URL"
+        required: false
+      zip_url:
+        description: "Public URL of the ZIP file"
+        required: false
+      branch:
+        description: "Branch to build (for github source)"
+        required: false
+        default: "main"
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Builder Repo
+        uses: actions/checkout@v4
+
+      - name: Fetch Source (GitHub)
+        if: ${{ github.event.inputs.source == 'github' }}
+        run: |
+          git clone --branch ${{ github.event.inputs.branch }} ${{ github.event.inputs.repo_url }} project_src
+          cd project_src
+
+      - name: Fetch Source (ZIP)
+        if: ${{ github.event.inputs.source == 'zip' }}
+        run: |
+          mkdir project_src
+          cd project_src
+          wget -O source.zip "${{ github.event.inputs.zip_url }}"
+          unzip source.zip
+          rm source.zip
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+
+      - name: Build APK
+        run: |
+          cd project_src
+          flutter pub get
+          flutter build apk --release
+
+      - name: Notify Webhook / Upload Artifact
+        run: |
+          echo "Build complete. Artifacts can be uploaded to R2 bucket here."
+          # Add logic to upload the APK from project_src/build/app/outputs/flutter-apk/app-release.apk
+          # and hit the Supabase or ForgeX webhook to update the build status

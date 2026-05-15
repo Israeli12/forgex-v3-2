@@ -1,0 +1,135 @@
+name: HTML Static AAB Build
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: ForgeX Build ID
+        required: true
+      zip_url:
+        description: URL to project ZIP
+        required: true
+      forgex_api_url:
+        description: ForgeX API base URL
+        required: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install Capacitor CLI
+        run: npm install -g @capacitor/cli @capacitor/assets
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Download and extract ZIP
+        run: |
+          curl -L "${{ github.event.inputs.zip_url }}" -o project.zip
+          unzip project.zip -d html-source
+
+      - name: Read forgex.json
+        run: |
+          CONFIG="html-source/forgex.json"
+          [ ! -f "$CONFIG" ] && echo "❌ forgex.json missing" && exit 1
+          echo "APP_ID=$(jq -r '.appId' $CONFIG)" >> $GITHUB_ENV
+          echo "APP_NAME=$(jq -r '.appName' $CONFIG)" >> $GITHUB_ENV
+          echo "VERSION=$(jq -r '.version' $CONFIG)" >> $GITHUB_ENV
+          echo "VERSION_CODE=$(jq -r '.versionCode' $CONFIG)" >> $GITHUB_ENV
+          echo "BG_COLOR=$(jq -r '.backgroundColor // "#ffffff"' $CONFIG)" >> $GITHUB_ENV
+          echo "MIN_SDK=$(jq -r '.minSdkVersion // 22' $CONFIG)" >> $GITHUB_ENV
+          echo "TARGET_SDK=$(jq -r '.targetSdkVersion // 34' $CONFIG)" >> $GITHUB_ENV
+          echo "ALLOW_HTTP=$(jq -r '.allowHttp // false' $CONFIG)" >> $GITHUB_ENV
+          echo "PLUGINS=$(jq -r '(.plugins // []) | join(" ")' $CONFIG)" >> $GITHUB_ENV
+          echo "PERMISSIONS=$(jq -c '.permissions // ["INTERNET"]' $CONFIG)" >> $GITHUB_ENV
+
+      - name: Scaffold Capacitor + copy web files
+        run: |
+          mkdir cap-project && cd cap-project
+          npm init -y
+          npm install @capacitor/core @capacitor/android
+          npx cap init "$APP_NAME" "$APP_ID" --web-dir www
+          cp -r ../html-source/* www/ && rm -f www/forgex.json
+          npx cap add android
+
+      - name: Install plugins
+        if: env.PLUGINS != ''
+        run: |
+          cd cap-project
+          for plugin in $PLUGINS; do npm install $plugin && npx cap sync android; done
+
+      - name: Inject permissions + build config
+        run: |
+          MANIFEST="cap-project/android/app/src/main/AndroidManifest.xml"
+          echo '${{ env.PERMISSIONS }}' | jq -r '.[]' | while read perm; do
+            sed -i "/<application/i\\    <uses-permission android:name=\"android.permission.$perm\" />" $MANIFEST
+          done
+          GRADLE="cap-project/android/app/build.gradle"
+          sed -i "s/minSdkVersion .*/minSdkVersion $MIN_SDK/" $GRADLE
+          sed -i "s/targetSdkVersion .*/targetSdkVersion $TARGET_SDK/" $GRADLE
+          sed -i "s/versionCode .*/versionCode $VERSION_CODE/" $GRADLE
+          sed -i "s/versionName .*/versionName \"$VERSION\"/" $GRADLE
+
+      - name: Get keystore
+        run: |
+          KEYSTORE_RESPONSE=$(curl -s -X POST \
+            "${{ github.event.inputs.forgex_api_url }}/api/keystore/get-or-create" \
+            -H "Content-Type: application/json" \
+            -d "{\"build_id\": \"${{ github.event.inputs.build_id }}\"}")
+          echo "$KEYSTORE_RESPONSE" | jq -r '.keystore_b64' | base64 -d > release.keystore
+          echo "KEY_ALIAS=$(echo "$KEYSTORE_RESPONSE" | jq -r '.alias')" >> $GITHUB_ENV
+          echo "KEY_PASS=$(echo "$KEYSTORE_RESPONSE" | jq -r '.key_password')" >> $GITHUB_ENV
+          echo "STORE_PASS=$(echo "$KEYSTORE_RESPONSE" | jq -r '.store_password')" >> $GITHUB_ENV
+
+      - name: Configure signing in gradle
+        run: |
+          GRADLE="cap-project/android/app/build.gradle"
+          cat >> $GRADLE << GRADEOF
+
+          android {
+            signingConfigs {
+              release {
+                storeFile file("../../../../release.keystore")
+                storePassword "$STORE_PASS"
+                keyAlias "$KEY_ALIAS"
+                keyPassword "$KEY_PASS"
+              }
+            }
+            buildTypes {
+              release {
+                signingConfig signingConfigs.release
+              }
+            }
+          }
+          GRADEOF
+
+      - name: Build AAB
+        run: |
+          cd cap-project/android
+          chmod +x gradlew
+          ./gradlew bundleRelease
+
+      - name: Upload AAB artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: html-aab-${{ github.event.inputs.build_id }}
+          path: cap-project/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 7
+
+      - name: Notify ForgeX
+        if: always()
+        run: |
+          STATUS=$([ "${{ job.status }}" = "success" ] && echo "success" || echo "failed")
+          curl -X POST "${{ github.event.inputs.forgex_api_url }}/api/builds/${{ github.event.inputs.build_id }}/complete" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\": \"$STATUS\", \"artifact_name\": \"app-release.aab\"}"

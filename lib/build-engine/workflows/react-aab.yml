@@ -1,0 +1,31 @@
+name: React Native AAB Build
+on:
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: ForgeX Build ID
+        required: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 17 }
+      - uses: actions/setup-node@v4
+        with: { node-version: 20, cache: npm }
+      - run: npm ci
+      - uses: android-actions/setup-android@v3
+      - run: chmod +x android/gradlew
+      - run: cd android && ./gradlew bundleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-aab-${{ github.event.inputs.build_id }}
+          path: android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 7
+      - name: Notify ForgeX
+        if: always()
+        run: |
+          curl -X POST "${{ secrets.FORGEX_API_URL }}/api/builds/${{ github.event.inputs.build_id }}/logs" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\": \"$([ '${{ job.status }}' = 'success' ] && echo 'success' || echo 'failed')\"}"
